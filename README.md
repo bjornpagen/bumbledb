@@ -1,12 +1,8 @@
 # bumbledb
 
-An embedded relational database for Rust and TypeScript.
+**An embedded relational database for Rust and TypeScript** — Free Join with SIMD columnar execution over LMDB, commit-time relational laws, built-in Allen interval algebra, and a serverless S3 conditional-`PUT` commit log.
 
-Schemas and queries are typed values, not SQL strings. Relations are sets, and
-every write is checked against the schema's laws in its final state before it
-commits. Joins run on Free Join over in-memory column images with SIMD kernels,
-on top of LMDB. The same database can run serverless, as a log of commands in
-S3 read through a disposable local cache.
+Schemas and queries are typed values, not SQL strings. Relations are true sets, and every write is checked against every declared law in its final state before it commits. Queries execute via Free Join over in-memory column images with SIMD filter, fold, and interval-classification kernels, backed by LMDB. The same engine runs either embedded in-process or serverless over an append-only command log in S3 with a disposable local cache.
 
 [Release notes](docs/release-2.0.md)
 · [TypeScript guide](ts/README.md)
@@ -16,20 +12,12 @@ S3 read through a disposable local cache.
 
 ## Why bumbledb
 
-- **Laws instead of scattered checks.** Keys, containments, interval keys,
-  coverage and capacity windows are declared once. A rejected write names
-  every violated law and cites the offending facts.
-- **Time is a value type.** Half-open intervals are built in, Allen's 13
-  interval relations are one predicate with a bitmask, and "no two bookings
-  overlap" is a one-line key.
-- **Exact values.** Integer arithmetic is checked, `f64` has one NaN and one
-  zero, and `Sum` and `Avg` are exact and round once.
-- **In-process speed.** Point reads take microseconds. Filters, folds and
-  Allen classification are SIMD kernels.
-- **Serverless without a server.** A hosted database is an immutable log in
-  S3: one conditional `PUT` per commit, automatic checkpoints, and migrations
-  that ship with your code.
-- **Small.** The hardware target is a Raspberry Pi Zero 2 with 512 MB of RAM.
+- **Commit-time relational laws.** Keys, containments, pointwise interval keys, coverage, and capacity windows are declared once in the schema. A rejected write names every violated law and cites the offending facts.
+- **First-class interval algebra.** Half-open intervals are built in, Allen's 13 interval relations compile to a single bitmask predicate, and "no two bookings overlap" is a one-line interval key.
+- **Exact arithmetic.** Integer arithmetic is checked, `f64` canonicalizes to one NaN and one zero, and `Sum` and `Avg` accumulate exactly and round once.
+- **Free Join + SIMD speed.** Cyclic joins (triangles), range scans, aggregations, and Allen overlap joins run over in-memory column images with SIMD kernels — outperforming indexed SQLite across all 32 measured read families.
+- **Serverless without a server.** A hosted database is an immutable log in S3: one conditional `PUT` (`If-None-Match: *`) per commit, automatic checkpoints, and migrations that ship with your code.
+- **Small, bounded footprint.** Hardware target is a Raspberry Pi Zero 2 (512 MB RAM). The query image cache is hard-capped at 128 MiB (`Options::image_cache_bytes`); queries exceeding memory fail with `Error::Capacity` instead of spilling.
 
 ## Rust
 
@@ -267,36 +255,35 @@ with per-tenant databases, migrations and an outbox.
 
 ## Performance
 
-The full benchmark suite ran on the 2.0 engine (Apple M2 Max, 2026-10-10): a
-1.2 µs median point lookup, a 5.8 µs range query, and lower medians than indexed
-SQLite in all 32 read families. Durable commits are fsync-bound: SQLite is faster
-on all 11 CRUD rows and on most batch commits, and declared-law refusals cost more
-than SQLite's constraint errors. The run was on a shared machine; see the
-[results and their limits](docs/perf/results.md).
+On the 2.0 full benchmark suite (Apple M2 Max, 2026-10-10; 2,879 differential oracle cases passed prior to timing), BumbleDB beats indexed SQLite on median latency in **all 32 read families**:
+
+| Read family | BumbleDB median | Indexed SQLite median | Speedup |
+| --- | ---: | ---: | ---: |
+| `point` (point lookup) | 1.2 µs | 1.5 µs | **1.2×** |
+| `range` (range query) | 5.8 µs | 158.4 µs | **27.5×** |
+| `containment_walk` | 2.8 µs | 85.4 µs | **30.6×** |
+| `triangle` (cyclic Free Join) | 1,711 µs | 39,909 µs | **23.3×** |
+| `conflict_pairs` (Allen interval join) | 23.1 µs | 3,179 µs | **137.7×** |
+| `balance` (account projection) | 2.4 µs | 396 µs | **163.9×** |
+| `stats` (multi-metric aggregation) | 411 µs | 94,696 µs | **230.3×** |
+| `busy_scan` (interval scan) | 4.9 µs | 3,579 µs | **727.8×** |
+
+Durable commits are fsync-bound: SQLite leads on all 11 application CRUD rows (0.78–0.99×) and 7 of 9 durable write-ladder rows, and declared-law refusals cost more than SQLite constraint errors. Measurements ran on a shared host; see the full [21-chart benchmark report and limits](docs/perf/results.md).
 
 ![Read latency against indexed SQLite](assets/bench-vs-sqlite.svg)
 
-The query image cache is capped at 128 MiB (`Options::image_cache_bytes`), and
-the memory map has a fixed 1 TiB virtual ceiling (`Options::map_ceiling`) that
-costs nothing until pages are written. A query over an in-memory limit fails
-with `Error::Capacity`; nothing spills to disk.
+The query image cache is capped at 128 MiB (`Options::image_cache_bytes`), and the memory map has a fixed 1 TiB virtual ceiling (`Options::map_ceiling`) that costs nothing until pages are written. A query over an in-memory limit fails with `Error::Capacity`; nothing spills to disk.
 
 ## Fit
 
-Good for embedded and edge apps, per-tenant or personal databases with one
-writer each, serverless backends that should cost nothing idle, and domains
-whose rules are worth stating as laws. Not for many concurrent writers on one
-database, working sets much larger than memory, or ad-hoc SQL.
+Good for embedded and edge applications, single-writer per-tenant or local-first databases, serverless backends with zero idle cost, and domains whose business rules belong in the schema as laws. Not for high-concurrency multi-writer OLTP on one database, working sets much larger than memory, or ad-hoc SQL.
 
-## Status
+## Verification & Status
 
-No stability guarantees yet, and not qualified for production.
-
-- 2.0 is a hard cutover: every format is new, and a 1.x store is refused as
-  `NotABumbleDb`.
-- The S3 store passed the conformance suite against real S3 Express and
-  Standard buckets, run by hand. CI covers the protocol with the in-memory and
-  filesystem stores and fault-injection simulations, not S3.
+- **Correctness harnesses:** Every CI and nightly run tests against independent differential oracles (`crates/bumbledb-bench` naive evaluator and SQLite differentials), deterministic fault-injection simulations for the S3 log protocol, wide nightly property sweeps (`deep`), and 4-shard nightly Miri (`miri_1`–`miri_4`).
+- **2.0 engine:** Clean-slate format cutover; 1.x stores are refused as `NotABumbleDb`.
+- **S3 conformance:** The hosted log passes the conformance suite against live AWS S3 Express and Standard buckets (run manually); CI exercises the protocol core via in-memory/filesystem stores and fault injection.
+- **Maturity:** Pre-production — no API or on-disk stability guarantees yet.
 
 ## Install
 
