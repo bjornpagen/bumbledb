@@ -1,7 +1,7 @@
-# Proposal 0003: a hard port to Idris 2 on idris-mlir
+# Proposal 0003: a hard port to Idris 2 on idris-llvm
 
 Status: **direction, not yet buildable.** First written 2026-10-09, with the code
-read at 9e0b6728e. It depends on work in `../idris-mlir` that is in progress or
+read at 9e0b6728e. It depends on work in `../idris-llvm` that is in progress or
 only proposed, and every dependency is named with its status in §8. Nothing here
 changes bumbledb today. It is a hard port: Rust goes, there is no
 interoperation period, and the on-disk and wire formats break freely, as
@@ -9,10 +9,10 @@ CLAUDE.md's hard-cutover rule already says.
 
 ## 1. Why
 
-bumbledb and idris-mlir follow the same governing principle, nearly word for
-word (`docs/design/representation-first.md`; idris-mlir's AGENTS.md "one thing,
+bumbledb and idris-llvm follow the same governing principle, nearly word for
+word (`docs/design/representation-first.md`; idris-llvm's AGENTS.md "one thing,
 one representation"). Much of bumbledb's machinery is Rust standing in for what
-Idris 2 compiled by idris-mlir gives as language:
+Idris 2 compiled by idris-llvm gives as language:
 
 - **Sealed witnesses.** `ValidatedPlan` and the `provably_distinct` witnesses
   (`plan/fj.rs`, `plan/fj/provably_distinct.rs`) are parse-don't-validate built
@@ -20,12 +20,12 @@ Idris 2 compiled by idris-mlir gives as language:
 - **Bit-identical twins.** Each SIMD kernel has a scalar twin kept
   bit-identical at every level (`exec/kernel.rs`, `mod reference`), plus
   runtime dispatch on the cached CPU level and a hand-tuned NEON Allen kernel
-  (`exec/kernel/neon`). Under idris-mlir one array program is vectorized for
+  (`exec/kernel/neon`). Under idris-llvm one array program is vectorized for
   each target by the compiler, and the twin is the same source compiled at one
   lane.
 - **Index-addressed pools.** COLT keeps nodes, chunks, map slots and key words
   in pools, not pointers (`exec/colt.rs`). That is the arena style
-  idris-mlir's acyclic heap asks for, so it carries over unchanged.
+  idris-llvm's acyclic heap asks for, so it carries over unchanged.
 - **Scope as a convention.** `db.write(|tx| …)` relies on closure scope to end
   a transaction. In Idris a transaction is a linear handle that must end in
   commit or abort, and forgetting is a type error.
@@ -36,14 +36,14 @@ with no query compiler written.
 
 The second reason is §4.5. bumbledb's engine, without storage and laws, is a
 relational core: typed relations, tries, worst-case optimal joins, folds,
-fixpoints. Extracted as its own library and shipped with idris-mlir, the same
-engine also serves idris-mlir's type checker and analyses. A faster join or a
+fixpoints. Extracted as its own library and shipped with idris-llvm, the same
+engine also serves idris-llvm's type checker and analyses. A faster join or a
 better planner then lands once and speeds up the database, the compiler and
 every program that queries relations.
 
-## 2. What idris-mlir is
+## 2. What idris-llvm is
 
-idris-mlir is a compiler for Idris 2. It goes from checked TT to an MLIR dialect
+idris-llvm is a compiler for Idris 2. It goes from checked TT to an MLIR dialect
 (`idr`) to LLVM and produces one statically linked native executable: a static
 PIE on Linux, and PIE on libSystem on macOS. Its two first-class targets are
 x86_64 Linux and arm64 macOS. What it provides that matters here:
@@ -57,17 +57,17 @@ x86_64 Linux and arm64 macOS. What it provides that matters here:
   missed in-place update into a compile error.
 - **Static normalization, no comptime feature.** The frontend normalizes the
   static part of the program on the type checker's interpreter, with array
-  operations as whole-array primitives (idris-mlir proposal 0003): closed
+  operations as whole-array primitives (idris-llvm proposal 0003): closed
   calls of total code become values; partial code never runs at compile time.
   `idr-specialize`, defunctionalization and inlining remove indirection.
 - **Arrays as memrefs, vectorized by default.** Array combinators become
   `linalg`, and `idr-in-bounds` erases bounds checks it can prove.
 - **No escape hatches in user code.** No `%foreign`, no C ABI, no raw
   pointers, no threads with shared memory. Rust is the one foreign world
-  (idris-mlir proposal 0013).
+  (idris-llvm proposal 0013).
 
-Measured on 2026-10-07 (idris-mlir `bench/runs/2026-10-07-f5a4dff9-darwin-arm64`),
-with the speedup shown as clang -O2's time over idris-mlir's:
+Measured on 2026-10-07 (idris-llvm `bench/runs/2026-10-07-f5a4dff9-darwin-arm64`),
+with the speedup shown as clang -O2's time over idris-llvm's:
 - spectral-norm-linear runs at 1.86× clang -O2's speed;
 - binary-trees 2.67×, rbtree 1.76×;
 - numeric code is at parity;
@@ -75,7 +75,7 @@ with the speedup shown as clang -O2's time over idris-mlir's:
 
 ## 3. The port, piece by piece
 
-| bumbledb today (9e0b6728e) | In Idris on idris-mlir |
+| bumbledb today (9e0b6728e) | In Idris on idris-llvm |
 | --- | --- |
 | `schema!` macro and the TS schema (`bumbledb-macros`, `ts/`) | A schema is an Idris value whose type indexes every relation, field and law. Relation and field identifiers are types, not strings. |
 | closed relations (`Status = { Open, Frozen }`) | Plain sum types. A closed relation's ids are its constructors. |
@@ -83,11 +83,11 @@ with the speedup shown as clang -O2's time over idris-mlir's:
 | rejections naming every violated law with its facts (`schema/evidence`) | The same evidence, produced by the compiled law queries: each violation is a result row, not a hand-built report. |
 | values (`bumbledb-theory`): checked integers, canonical `f64`, half-open intervals, Allen's 13-bit mask | Checked integers are types whose operations fail instead of wrapping. `CanonDouble` can only be built by canonicalizing (one NaN, one zero). `Interval` carries an erased proof that its start is not after its end. The Allen mask stays a 13-bit word. |
 | `ValidatedPlan`, distinctness witnesses | Erased proofs indexed by the query: `ValidatedPlan q`. |
-| column images, SoA slabs, immutable, shared by `Arc` (`image.rs`) | Shaped columnar arrays (idris-mlir proposal 0007). One image per shard (§5). |
+| column images, SoA slabs, immutable, shared by `Arc` (`image.rs`) | Shaped columnar arrays (idris-llvm proposal 0007). One image per shard (§5). |
 | COLT, `Cursor = Node \| Row`, `KeyCount = Exact \| Estimate` | Unchanged in representation: sum types over arenas. |
 | SIMD kernels: scans, compaction, Allen masks, folds, gathers (`exec/kernel/*`) | One array program each, lowered to `linalg` and vectorized per target. The scalar reference is the same source at one lane, and the gate is a differential test of one lane against N. The NEON Allen specialization and the runtime level dispatch go (measurement rule in §4.2). |
 | `db.write(\|tx\| …)`, `WorkContext` | A linear transaction handle. `WorkContext` becomes an explicit argument of the shell. |
-| LMDB through `heed` (`storage/`) | Through Rust: heed and LMDB reached by idris-mlir proposal 0013's generated bindings, linked statically as bitcode. LMDB's C is reached only inside the Rust crate. |
+| LMDB through `heed` (`storage/`) | Through Rust: heed and LMDB reached by idris-llvm proposal 0013's generated bindings, linked statically as bitcode. LMDB's C is reached only inside the Rust crate. |
 | the command log in S3 (`bumbledb-log`) | Its logic (frames, fold, receipts, replica) is ported to Idris. The S3 client is a Rust crate through 0013. |
 | Node binding through napi (`bumbledb-node`) | No C ABI exists by design, so napi is impossible. Decided: the TypeScript package loads a WebAssembly build (§6). |
 | `blake3` | Through Rust (0013), not re-implemented. |
@@ -164,8 +164,8 @@ A plan fixed at compile time can be wrong for the data it meets. Decided:
 What bumbledb's engine is, without persistence, laws and the log, is a general
 relational core: typed relations, lazy tries, Free Join, the planner, the
 executor as an interpreter, semi-naive fixpoints and e-graphs. It is
-idris-mlir's `libs/mlir-relational`, specified there in proposal 0010 (its
-layers, its consumers including idris-mlir's elaborator and frontend, its
+idris-llvm's `libs/mlir-relational`, specified there in proposal 0010 (its
+layers, its consumers including idris-llvm's elaborator and frontend, its
 gates against Soufflé and egglog, and why it lives in the compiler's tree).
 bumbledb depends on it as a package, and its own code shrinks to what is
 genuinely about being a database: storage, laws and the judge, the log,
@@ -173,7 +173,7 @@ transactions and shard partitioning.
 
 ## 5. Concurrency: shards own partitions
 
-idris-mlir's runtime is thread-per-core shards with no shared heap (its
+idris-llvm's runtime is thread-per-core shards with no shared heap (its
 proposal 0009): values cross shards by move or copy. bumbledb today shares
 immutable images across threads through `Arc`.
 
@@ -192,14 +192,14 @@ the design.
 ## 6. TypeScript and the Pi
 
 - **TypeScript.**
-  - napi needs a C ABI, which idris-mlir refuses by design.
-  - Decided: a WebAssembly target entry in idris-mlir (wasm32 with WASI as the
+  - napi needs a C ABI, which idris-llvm refuses by design.
+  - Decided: a WebAssembly target entry in idris-llvm (wasm32 with WASI as the
     platform layer), with the TS package loading the module in process. This
     keeps bumbledb's in-process speed promise. A local server would break it,
     so it is rejected.
   - The hosted mode stays a TS-side concern over the same module.
 - **Raspberry Pi Zero 2.**
-  - Needs an aarch64 Linux target entry in idris-mlir (static PIE with musl, as
+  - Needs an aarch64 Linux target entry in idris-llvm (static PIE with musl, as
     x86_64 Linux has).
   - Cross-compiled: the compiler itself does not fit in 512 MB, but programs
     do.
@@ -209,9 +209,9 @@ the design.
 ## 7. What is harder in Idris than in Rust, honestly
 
 - **Ecosystem.** LMDB, S3, blake3 and serde-like encoding all come through
-  Rust interop, which idris-mlir has not built.
-- **Text columns.** idris-mlir trails C 2 to 8× on bytes and strings today.
-  Contiguous runs (idris-mlir work item W11) must land before text-heavy
+  Rust interop, which idris-llvm has not built.
+- **Text columns.** idris-llvm trails C 2 to 8× on bytes and strings today.
+  Contiguous runs (idris-llvm work item W11) must land before text-heavy
   queries reach parity.
 - **Predictability.** In-place updates and erased checks depend on analyses.
   Every hot path gets the in-place promise (`--demand-in-place`) and an
@@ -226,16 +226,16 @@ the design.
 
 ## 8. Dependencies, each with its status on 2026-10-10
 
-| Needed from idris-mlir | Status |
+| Needed from idris-llvm | Status |
 | --- | --- |
 | a self-hosting frontend, static native compiler | stage 0 done; `make self` shows stage 2 identical to stage 3 (1ce907d3); the C++ toolchain is built on arm64 (8395d4f7); x86_64 Linux is not |
 | typed arrays of any rank, fusion, bufferization (proposal 0007) | proposed |
 | shards, the reactor, fork/join (proposal 0009) | proposed |
 | Rust interop: heed/LMDB, S3, blake3 (proposal 0013) | proposed, not started. Storage waits on it; the rest of this port does not |
 | IORef, growable arrays, Integer shifts, record boxing | written, and compiled on the arm64 toolchain (f2d87554) |
-| `mlir-relational` in `libs/` (§4.5): relations, joins, fixpoints, e-graphs | proposed in idris-mlir 0010; nothing written |
-| the fork's elaborator on flat, hash-consed terms, with constraints and rewrite on `mlir-relational` | proposed in idris-mlir 0006, 0005 and 0010. The term arena is 0005's |
-| static normalization, no comptime feature | decided (idris-mlir 0003); `idr-eval` is out of the simplify round; the pass is not deleted |
+| `mlir-relational` in `libs/` (§4.5): relations, joins, fixpoints, e-graphs | proposed in idris-llvm 0010; nothing written |
+| the fork's elaborator on flat, hash-consed terms, with constraints and rewrite on `mlir-relational` | proposed in idris-llvm 0006, 0005 and 0010. The term arena is 0005's |
+| static normalization, no comptime feature | decided (idris-llvm 0003); `idr-eval` is out of the simplify round; the pass is not deleted |
 | aarch64 Linux and wasm32 target entries | not proposed yet; each is a new target entry, not a rewrite. wasm32 is a target, not the evaluator |
 
 ## 9. Staged plan
@@ -248,13 +248,13 @@ suite.
 
 | Stage | Content | Gate |
 | --- | --- | --- |
-| P0 | idris-mlir prerequisites: self-hosting, 0013 for heed and S3, 0007's columns, 0009's shards | their own gates |
+| P0 | idris-llvm prerequisites: self-hosting, 0013 for heed and S3, 0007's columns, 0009's shards | their own gates |
 | P1 | `bumbledb-theory`: Allen relations, intervals, canonical floats, as types | its tests ported, all passing |
 | P2 | schema, laws, judge (§3, §4.3) | the oracle's admission cases |
 | P3 | images and kernels as array programs (§4.2) | kernel benches at ≥ 90% of Rust on both targets |
 | P4 | `mlir-relational` layer 1: relations, tries, Free Join, the planner, the executor as an interpreter (§4.5) | read families and scenarios at ≥ 80% of the Rust engine |
 | P4b | `mlir-relational` layers 2 and 3: semi-naive fixpoints, e-graphs (§4.5) | within 1.5× of Soufflé (compiled) and of egglog on their benchmarks |
-| P4c | idris-mlir's elaborator on the library: unification and shape-equality rewriting (§4.5) | a shape-equality corpus from idris-mlir proposal 0007 never blocks; elaboration of base no slower than before |
+| P4c | idris-llvm's elaborator on the library: unification and shape-equality rewriting (§4.5) | a shape-equality corpus from idris-llvm proposal 0007 never blocks; elaboration of base no slower than before |
 | P5 | prepared-query specialization and plan variants (§4.1, §4.4) | the 34 scenario queries at ≥ 1.5× the Rust engine, prepared |
 | P6 | storage and log (LMDB, S3) through Rust | the storage, CRUD and lifecycle lanes |
 | P7 | shards (§5) | the multi-core lanes at ≥ the Rust engine |
@@ -272,10 +272,10 @@ suite.
   types are what make compile-time planning possible.
 - **A server for TypeScript.** It breaks the in-process promise (§6).
 - **Sharing images across shards from the start.** It needs a shared heap that
-  idris-mlir's runtime deliberately does not have; it waits for "lend" (§5).
+  idris-llvm's runtime deliberately does not have; it waits for "lend" (§5).
 - **Keeping the engine inside bumbledb.** The compiler would then need a second
   join engine, unifier and rewrite system of its own: two copies of one
   mechanism, which drift (§4.5).
 - **The relational core in bumbledb's repository.** The compiler builds only
   from its own tree, and it consumes the library. So the library lives in
-  idris-mlir's `libs/`, and bumbledb depends on it.
+  idris-llvm's `libs/`, and bumbledb depends on it.
